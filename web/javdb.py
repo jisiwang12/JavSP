@@ -57,6 +57,8 @@ API_UA = 'Dart/3.5 (dart:io)'
 _sign_cache = {'sig': None, 'ts': 0}
 # 匿名 API 已被 JavDB 收紧为登录鉴权；同一进程内避免为每部影片重复试探
 _api_login_required_until = 0
+_cookie_warning_lock = threading.Lock()
+_cookie_expiry_warned = False
 
 api_request = Request()
 api_request.timeout = max(cfg.Network.timeout, 20)
@@ -65,6 +67,19 @@ api_request.headers.update({
     'Accept-Language': 'zh-TW',
 })
 api_request.cookies = manual_cookies.copy()
+
+
+def _warn_cookie_expired():
+    """配置的 Cookie 失效时只提醒一次，刮削仍继续走网页兜底"""
+    global _cookie_expiry_warned
+    with _cookie_warning_lock:
+        if _cookie_expiry_warned:
+            return
+        _cookie_expiry_warned = True
+    logger.warning(
+        'JavDB 登录凭据/Cookie 已失效，本次将尝试网页兜底。'
+        '为避免评分漏抓，请在 config.ini 的 [Crawler] javdb_cookie 中更新 Cookie。'
+    )
 
 
 def _api_sign() -> str:
@@ -109,6 +124,8 @@ def _api_get(path, **params):
         message = body.get('message') or ''
         if action == 'JWTVerificationError':
             _api_login_required_until = time.time() + 6 * 60 * 60
+            if manual_cookies:
+                _warn_cookie_expired()
             raise CredentialError(f'JavDB API: 需要登录: {message}')
         if action in ('ParameterInvalid', 'NonExistentUser'):
             raise WebsiteError(f'JavDB API: {action}: {message}')
@@ -378,6 +395,8 @@ def _try_cookies_bypass(url):
         if r.status_code == 200:
             if urllib.parse.urlparse(r.url).path.startswith('/login'):
                 # 这组Cookies也过期了，继续尝试下一组
+                if cookies_source == 'config.ini':
+                    _warn_cookie_expired()
                 logger.debug(f'{cookies_source}: Cookies已过期，跳过')
                 return None
             html = resp2html(r)
