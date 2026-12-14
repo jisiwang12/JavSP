@@ -131,6 +131,8 @@ dmypy.json
 ver_hook.py
 # cached data
 *.cache.json
+# JavDB App v2 device credentials (contains device_secret)
+javdb_device*.json
 
 .idea
 .vscode
