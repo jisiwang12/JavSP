@@ -136,3 +136,6 @@ javdb_device*.json
 
 .idea
 .vscode
+
+# local config with secrets
+config.local.ini
