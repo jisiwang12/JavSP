@@ -4,6 +4,7 @@ import sys
 import time
 import shutil
 import logging
+import urllib.parse
 import requests
 import contextlib
 import cloudscraper
@@ -226,6 +227,39 @@ def urlretrieve(url, filename=None, reporthook=None, headers=None):
                         reporthook(blocknum, bs, size)  # 每写入一次运行一次回调函数
 
 
+_OBFUSCATED_IMAGE_DOMAINS = ('mllsh.com', 'spfcas.com', 'jdbstatic.com')
+
+
+def is_obfuscated_image_url(url):
+    """判断是否为 JavDB 图片CDN（返回首字节key、其余XOR key的混淆流）"""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or '').lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith('.' + d) for d in _OBFUSCATED_IMAGE_DOMAINS)
+
+
+def _looks_like_image(data):
+    if len(data) >= 3 and data[:3] == b'\xff\xd8\xff':
+        return True
+    if len(data) >= 8 and data[:8] == b'\x89PNG\r\n\x1a\n':
+        return True
+    if len(data) >= 6 and data[:6] in (b'GIF87a', b'GIF89a'):
+        return True
+    if len(data) >= 12 and data[8:12] == b'WEBP':
+        return True
+    return False
+
+
+def deobfuscate_cdn_image(data):
+    """还原 JavDB CDN 混淆图片；还原后不是已知图片格式则原样返回"""
+    if len(data) < 3:
+        return data
+    key = data[0]
+    decoded = bytes(b ^ key for b in data[1:])
+    return decoded if _looks_like_image(decoded) else data
+
+
 def download(url, output_path, desc=None):
     """下载指定url的资源"""
     # 支持“下载”本地资源，以供fc2fan的本地镜像所使用
@@ -244,7 +278,17 @@ def download(url, output_path, desc=None):
                              miniters=1, desc=desc, leave=False) as t:
         urlretrieve(url, filename=output_path, reporthook=t.update_to, headers=referrer)
         info = {k: t.format_dict[k] for k in ('total', 'elapsed', 'rate')}
-        return info
+    if is_obfuscated_image_url(url):
+        try:
+            with open(output_path, 'rb') as f:
+                raw = f.read()
+            decoded = deobfuscate_cdn_image(raw)
+            if decoded != raw:
+                with open(output_path, 'wb') as f:
+                    f.write(decoded)
+        except OSError as e:
+            logger.debug(f'JavDB CDN图片解密失败: {e}', exc_info=True)
+    return info
 
 
 def open_in_chrome(url, new=0, autoraise=True):

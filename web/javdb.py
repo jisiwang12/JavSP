@@ -3,6 +3,10 @@ import os
 import re
 import sys
 import time
+import json
+import hmac
+import string
+import secrets
 import threading
 import hashlib
 import logging
@@ -53,12 +57,24 @@ API_SECRET = (
     '7d5a6e1a57691123c1a931c057842fb73ba3b3c83bcd69c17ccf174081e3d8aa'
 )
 API_UA = 'Dart/3.5 (dart:io)'
-# 服务端按时间戳容忍约300秒，签名可短时复用
+# 服务端按时间戳容忍约300秒，签名可短时复用（旧v1签名，登录/验证码接口仍接受）
 _sign_cache = {'sig': None, 'ts': 0}
+
+# App 1.9.44+ v2设备签名材料（libsecurity.so逆向所得）
+API_V2_KEY_ID = 'zgderkluz0'
+API_V2_HMAC_KEY = (
+    'e1184d85e8e82e466ecc6d6932462eeae0ef6856f15288222234d107b1f812b6'
+)
+API_V2_NONCE_LEN = 24
+API_V2_DEVICE_FILE = 'javdb_device.json'
+
 # 匿名 API 已被 JavDB 收紧为登录鉴权；同一进程内避免为每部影片重复试探
 _api_login_required_until = 0
 _cookie_warning_lock = threading.Lock()
 _cookie_expiry_warned = False
+_api_request_lock = threading.Lock()
+_device_lock = threading.Lock()
+_device_cache = None
 
 api_request = Request()
 api_request.timeout = max(cfg.Network.timeout, 20)
@@ -78,8 +94,169 @@ def _warn_cookie_expired():
         _cookie_expiry_warned = True
     logger.warning(
         'JavDB 登录凭据/Cookie 已失效，本次将尝试网页兜底。'
-        '为避免评分漏抓，请在 config.ini 的 [Crawler] javdb_cookie 中更新 Cookie。'
+        '为避免评分漏抓，请在 config.ini 的 [Crawler] 中更新 '
+        'javdb_token（App JWT）或 javdb_cookie。'
     )
+
+
+def _api_token():
+    """App登录JWT：优先config.ini [Crawler] javdb_token，其次环境变量JAVDB_TOKEN"""
+    token = ''
+    try:
+        token = cfg.Crawler.get('javdb_token') or ''
+    except Exception:
+        token = ''
+    return (token or os.environ.get('JAVDB_TOKEN') or '').strip()
+
+
+def _api_device_file():
+    """v2设备凭据缓存文件路径（相对路径以当前工作目录为基准）"""
+    path = ''
+    try:
+        path = (cfg.Crawler.get('javdb_device_file') or '').strip()
+    except Exception:
+        path = ''
+    path = os.environ.get('JAVDB_DEVICE_FILE') or path or API_V2_DEVICE_FILE
+    return path if os.path.isabs(path) else os.path.abspath(path)
+
+
+def _random_nonce(length=API_V2_NONCE_LEN):
+    alphabet = string.ascii_letters + string.digits
+    return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _v2_canonical(method, api_path, query, body, ts, nonce, last_id):
+    body_hash = hashlib.sha256(body or b'').hexdigest()
+    return '\n'.join([
+        'JD2', method.upper(), api_path, query or '',
+        body_hash, ts, nonce, last_id,
+    ])
+
+
+def _v2_sign(secret, canonical):
+    return hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+
+
+def _load_device_file():
+    path = _api_device_file()
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    device_id = (data.get('device_id') or '').strip()
+    device_secret = (data.get('device_secret') or '').strip()
+    if not device_id or not device_secret:
+        return None
+    return {'device_id': device_id,
+            'device_secret': device_secret,
+            'server_time': data.get('server_time')}
+
+
+def _save_device_file(device):
+    path = _api_device_file()
+    try:
+        directory = os.path.dirname(path)
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(device, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        logger.debug(f'JavDB API: 保存设备凭据失败: {e}')
+
+
+def _request_api_raw(method, url, headers, body=None):
+    """串行发送API请求并临时覆盖请求头，避免并发刮削时头部互相污染"""
+    with _api_request_lock:
+        for key in ('Authorization', 'authorization', 'X-JD-Key', 'X-JD-Device',
+                    'X-JD-Ts', 'X-JD-Nonce', 'X-JD-Sign', 'jdsignature',
+                    'jdSignature', 'Content-Type'):
+            api_request.headers.pop(key, None)
+        api_request.headers.update(headers)
+        if method.upper() == 'GET':
+            return api_request.get(url, delay_raise=True)
+        return api_request.post(url, body, delay_raise=True)
+
+
+def _register_device():
+    """POST /api/v2/devices 注册新的v2设备凭据"""
+    ts = str(int(time.time()))
+    nonce = _random_nonce()
+    body = json.dumps({
+        'platform': 'android',
+        'app_version': 'official',
+        'app_version_number': '1.9.44',
+    }, separators=(',', ':')).encode('utf-8')
+    canonical = _v2_canonical('POST', '/api/v2/devices', '', body, ts, nonce, API_V2_KEY_ID)
+    headers = {
+        'User-Agent': API_UA,
+        'Accept-Language': 'zh-TW',
+        'Content-Type': 'application/json',
+        'X-JD-Key': API_V2_KEY_ID,
+        'X-JD-Ts': ts,
+        'X-JD-Nonce': nonce,
+        'X-JD-Sign': _v2_sign(API_V2_HMAC_KEY, canonical),
+    }
+    r = _request_api_raw('POST', f'{API_BASE}/v2/devices', headers, body)
+    try:
+        envelope = r.json()
+    except ValueError:
+        raise WebsiteError(f'JavDB API: 设备注册响应不是JSON (status={r.status_code})')
+    if not envelope.get('success'):
+        raise SiteBlocked(
+            f'JavDB API: 设备注册失败: {envelope.get("action") or ""} '
+            f'{envelope.get("message") or ""}'
+        )
+    data = envelope.get('data') or {}
+    device_id = (data.get('device_id') or '').strip()
+    device_secret = (data.get('device_secret') or '').strip()
+    if not device_id or not device_secret:
+        raise SiteBlocked('JavDB API: 设备注册响应缺少device_id/device_secret')
+    device = {
+        'device_id': device_id,
+        'device_secret': device_secret,
+        'server_time': data.get('server_time'),
+    }
+    _save_device_file(device)
+    return device
+
+
+def _ensure_device(force_refresh=False):
+    """获取v2设备凭据：文件缓存 → 环境变量 → 自动注册并写回文件"""
+    global _device_cache
+    with _device_lock:
+        if _device_cache and not force_refresh:
+            return _device_cache
+        if not force_refresh:
+            cached = _load_device_file()
+            if cached:
+                _device_cache = cached
+                return cached
+            env_id = (os.environ.get('JAVDB_DEVICE_ID') or '').strip()
+            env_secret = (os.environ.get('JAVDB_DEVICE_SECRET') or '').strip()
+            if env_id and env_secret:
+                _device_cache = {'device_id': env_id, 'device_secret': env_secret}
+                return _device_cache
+        device = _register_device()
+        _device_cache = device
+        return device
+
+
+def _build_v2_headers(path, qs):
+    device = _ensure_device()
+    ts = str(int(time.time()))
+    nonce = _random_nonce()
+    canonical = _v2_canonical('GET', '/api' + path, qs, b'', ts, nonce,
+                              device['device_id'])
+    return {
+        'Authorization': 'Bearer ' + _api_token(),
+        'X-JD-Device': device['device_id'],
+        'X-JD-Ts': ts,
+        'X-JD-Nonce': nonce,
+        'X-JD-Sign': _v2_sign(device['device_secret'], canonical),
+    }
 
 
 def _api_sign() -> str:
@@ -94,44 +271,70 @@ def _api_sign() -> str:
 
 
 def _fix_img(url):
-    """API返回的图片域名是负载均衡占位，替换为官方CDN"""
+    """规范化图片URL：保留tp.mllsh.com/tp.spfcas.com（混淆流由下载层解密），旧c0直链改到可用CDN"""
     if not url:
         return url
-    return re.sub(r'https://.*?/rhe951l4q', 'https://c0.jdbstatic.com', url)
+    if url.startswith('https://c0.jdbstatic.com'):
+        return url.replace('https://c0.jdbstatic.com', 'https://tp.spfcas.com/rhe951l4q', 1)
+    return url
 
 
 def _api_get(path, **params):
-    """请求私有API并返回data字段"""
-    global _api_login_required_until
+    """请求私有API并返回data字段。
+
+    配置了 javdb_token 时使用 Bearer JWT + v2设备签名；签名失败/设备过期
+    会自动重新注册设备并重试一次。未配置 token 时保留旧v1签名请求（用于
+    兼容旧测试与触发登录态提示）。
+    """
+    global _api_login_required_until, _device_cache
     if time.time() < _api_login_required_until:
         raise CredentialError('JavDB API: 需要登录')
-    sig = _api_sign()
-    api_request.headers['jdsignature'] = sig
-    api_request.headers['jdSignature'] = sig
     qs = '&'.join(f'{k}={urllib.parse.quote(str(v))}' for k, v in params.items() if v is not None)
     url = f'{API_BASE}{path}' + (f'?{qs}' if qs else '')
-    r = api_request.get(url, delay_raise=True)
-    if r.status_code == 404:
-        raise WebsiteError(f'JavDB API: 404 Not Found: {path}')
-    if r.status_code != 200:
-        raise WebsiteError(f'JavDB API: {r.status_code} 非预期状态码: {url}')
-    try:
-        body = r.json()
-    except ValueError:
-        raise WebsiteError(f'JavDB API: 响应不是JSON: {url}')
-    if not body.get('success'):
-        action = body.get('action') or ''
-        message = body.get('message') or ''
-        if action == 'JWTVerificationError':
-            _api_login_required_until = time.time() + 6 * 60 * 60
-            if manual_cookies:
-                _warn_cookie_expired()
-            raise CredentialError(f'JavDB API: 需要登录: {message}')
-        if action in ('ParameterInvalid', 'NonExistentUser'):
-            raise WebsiteError(f'JavDB API: {action}: {message}')
-        # 签名被拒/密钥失效等一律视为站点阻断，触发网页兜底
-        raise SiteBlocked(f'JavDB API: {action or "失败"}: {message or url}')
-    return body.get('data') or {}
+    token = _api_token()
+    for attempt in range(2):
+        if token:
+            headers = _build_v2_headers(path, qs)
+        else:
+            sig = _api_sign()
+            headers = {'jdsignature': sig, 'jdSignature': sig}
+        r = _request_api_raw('GET', url, headers)
+        body = None
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if body is None:
+            if r.status_code == 404:
+                raise WebsiteError(f'JavDB API: 404 Not Found: {path}')
+            if r.status_code != 200:
+                raise WebsiteError(f'JavDB API: {r.status_code} 非预期状态码: {url}')
+            raise WebsiteError(f'JavDB API: 响应不是JSON: {url}')
+        if not body.get('success'):
+            action = body.get('action') or ''
+            message = body.get('message') or ''
+            if token and attempt == 0 and action in (
+                    'DeviceExpired', 'InvalidAppKey', 'InvalidSignature'):
+                logger.debug(f'JavDB API: {action}，重新注册设备后重试')
+                _device_cache = None
+                try:
+                    _ensure_device(force_refresh=True)
+                except Exception:
+                    logger.debug('JavDB API: 重新注册设备失败', exc_info=True)
+                continue
+            if action == 'JWTVerificationError':
+                _api_login_required_until = time.time() + 6 * 60 * 60
+                if manual_cookies or token:
+                    _warn_cookie_expired()
+                raise CredentialError(f'JavDB API: 需要登录: {message}')
+            if action in ('ParameterInvalid', 'NonExistentUser'):
+                raise WebsiteError(f'JavDB API: {action}: {message}')
+            # 签名被拒/密钥失效等一律视为站点阻断，触发网页兜底
+            raise SiteBlocked(f'JavDB API: {action or "失败"}: {message or url}')
+        if r.status_code != 200:
+            raise WebsiteError(f'JavDB API: {r.status_code} 非预期状态码: {url}')
+        return body.get('data') or {}
+    raise SiteBlocked('JavDB API: 设备签名重试失败')
 
 
 def _norm_code(s) -> str:
