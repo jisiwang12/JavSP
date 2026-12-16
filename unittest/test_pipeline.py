@@ -264,3 +264,14 @@ def test_host_limit_independent(movie, monkeypatch):
             pytest.fail('同站请求超出并发上限')
         with request_slot('https://two.invalid', 1) as budget:
             assert 0 < budget <= 1
+
+
+def test_instant_local_copy(tmp_path, monkeypatch):
+    from web import base
+    source = tmp_path / 'cover.jpg'
+    source.write_bytes(b'cover')
+    target = tmp_path / 'fanart.jpg'
+    monkeypatch.setattr(base, 'time', SimpleNamespace(perf_counter=lambda: 1.0))
+    stats = base.download(str(source), str(target))
+    assert target.read_bytes() == source.read_bytes()
+    assert stats == {'total': 5, 'elapsed': 0, 'rate': None}
