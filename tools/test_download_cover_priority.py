@@ -1,8 +1,6 @@
 """验证 download_cover 严格按 covers 优先级顺序取结果（不被并发抢跑）"""
 import os, sys
-ROOT = r'H:\Idea\JavSP-1.8'
-os.chdir(ROOT); sys.path.insert(0, ROOT)
-sys.argv = [sys.argv[0], '-c', os.path.join(ROOT, 'config.ini')]
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
 import tempfile
 import unittest.mock as mock
@@ -33,7 +31,7 @@ def test_priority_order():
     def fake_valid_pic(pic_path):
         return os.path.exists(pic_path) and os.path.getsize(pic_path) > 0
 
-    import JavSP
+    from core import downloader as JavSP
     with mock.patch.object(JavSP, 'download', side_effect=fake_download), \
          mock.patch.object(JavSP, 'valid_pic', side_effect=fake_valid_pic), \
          mock.patch.object(JavSP, 'get_fmt_size', return_value='1B'), \
@@ -65,7 +63,7 @@ def test_javdb_fallback():
     def fake_valid_pic(pic_path):
         return os.path.exists(pic_path) and os.path.getsize(pic_path) > 0
 
-    import JavSP
+    from core import downloader as JavSP
     with mock.patch.object(JavSP, 'download', side_effect=fake_download), \
          mock.patch.object(JavSP, 'valid_pic', side_effect=fake_valid_pic):
         with tempfile.TemporaryDirectory() as td:
@@ -78,7 +76,7 @@ def test_javdb_fallback():
 
 
 def test_all_fail():
-    import JavSP
+    from core import downloader as JavSP
     def fake_download(url, pic_path, desc=None):
         raise RuntimeError('fail')
 

@@ -11,6 +11,7 @@ import threading
 import hashlib
 import logging
 import urllib.parse
+import requests
 from email.utils import parsedate_to_datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -18,7 +19,8 @@ from web.base import Request, resp2html
 from web.exceptions import *
 from core.func import *
 from core.avid import guess_av_type
-from core.config import cfg
+from core.config import cfg, args
+from core.statistics import record
 from core.datatype import MovieInfo, GenreMap
 from core.chromium import get_browsers_cookies
 
@@ -156,6 +158,8 @@ def _load_device_file():
 
 
 def _save_device_file(device):
+    if args.dry_run:
+        return
     path = _api_device_file()
     try:
         directory = os.path.dirname(path)
@@ -223,11 +227,11 @@ def _register_device():
     return device
 
 
-def _ensure_device(force_refresh=False):
+def _ensure_device(force_refresh=False, stale_id=None):
     """获取v2设备凭据：文件缓存 → 环境变量 → 自动注册并写回文件"""
     global _device_cache
     with _device_lock:
-        if _device_cache and not force_refresh:
+        if _device_cache and (not force_refresh or (stale_id and _device_cache['device_id'] != stale_id)):
             return _device_cache
         if not force_refresh:
             cached = _load_device_file()
@@ -298,7 +302,18 @@ def _api_get(path, **params):
         else:
             sig = _api_sign()
             headers = {'jdsignature': sig, 'jdSignature': sig}
-        r = _request_api_raw('GET', url, headers)
+        try:
+            r = _request_api_raw('GET', url, headers)
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt:
+                raise
+            time.sleep(0.25)
+            continue
+        if r.status_code == 429:
+            raise SiteBlocked('JavDB API: 请求过于频繁')
+        if r.status_code >= 500 and not attempt:
+            time.sleep(0.25)
+            continue
         body = None
         try:
             body = r.json()
@@ -316,11 +331,7 @@ def _api_get(path, **params):
             if token and attempt == 0 and action in (
                     'DeviceExpired', 'InvalidAppKey', 'InvalidSignature'):
                 logger.debug(f'JavDB API: {action}，重新注册设备后重试')
-                _device_cache = None
-                try:
-                    _ensure_device(force_refresh=True)
-                except Exception:
-                    logger.debug('JavDB API: 重新注册设备失败', exc_info=True)
+                _ensure_device(force_refresh=True, stale_id=headers['X-JD-Device'])
                 continue
             if action == 'JWTVerificationError':
                 _api_login_required_until = time.time() + 6 * 60 * 60
@@ -842,16 +853,30 @@ def parse_data_web(movie: MovieInfo):
 # ---------------------------------------------------------------------------
 def parse_data(movie: MovieInfo):
     """从JavDB抓取并解析指定番号的数据：优先私有API，失败则回退网页抓取"""
+    started = time.monotonic()
+    outcome = 'error'
     try:
-        parse_data_api(movie)
+        result = MovieInfo(movie.dvdid) if movie.dvdid else MovieInfo(cid=movie.cid)
+        result.cid = movie.cid
+        parse_data_api(result)
+        vars(movie).update(vars(result))
+        outcome = 'ok'
         return
     except (MovieNotFoundError, MovieDuplicateError):
+        outcome = 'miss'
         # 搜索无结果/结果不唯一时仍尝试网页（两边索引可能不一致）
         logger.debug('JavDB API: 搜索未命中，回退到网页抓取')
     except CredentialError:
+        outcome = 'auth'
         logger.debug('JavDB API: 需要登录，回退到网页抓取')
+    except requests.Timeout:
+        outcome = 'timeout'
+    except SiteBlocked:
+        outcome = 'blocked'
     except Exception as e:
         logger.warning(f'JavDB API抓取失败，回退到网页抓取: {e}', exc_info=True)
+    finally:
+        record('JavDB API', outcome, started)
     parse_data_web(movie)
 
 

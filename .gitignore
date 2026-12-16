@@ -139,3 +139,5 @@ javdb_device*.json
 
 # local config with secrets
 config.local.ini
+
+.javsp.sqlite3*

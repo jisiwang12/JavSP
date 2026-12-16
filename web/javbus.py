@@ -7,12 +7,12 @@ import threading
 
 import requests
 import lxml.html
+from lxml.etree import ParserError
 
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from web.base import *
+from web.base import resp2html
 from web.exceptions import *
-from core.func import *
 from core.config import cfg
 from core.datatype import MovieInfo, GenreMap
 
@@ -170,45 +170,66 @@ def _get_movie_page(url):
     return resp
 
 
-def parse_data(movie: MovieInfo):
-    """从网页抓取并解析指定番号的数据
-    Args:
-        movie (MovieInfo): 要解析的影片信息，解析后的信息直接更新到此变量内
-    """
-    url = f'{base_url}/{movie.dvdid}'
+def _detail(url, avid):
     resp = _get_movie_page(url)
-    html = resp2html(resp)
-    # 引入登录验证后状态码不再准确，因此还要额外通过检测标题来确认是否发生了404
-    page_title = html.xpath('/html/head/title/text()')
-    if page_title and page_title[0].startswith('404 Page Not Found!'):
-        raise MovieNotFoundError(__name__, movie.dvdid)
+    if resp.status_code == 404:
+        raise MovieNotFoundError(__name__, avid)
+    if resp.status_code in (401, 403, 429) or _is_age_gate(resp):
+        raise SiteBlocked(f'JavBus 访问受限或需要验证: {url} (HTTP {resp.status_code})')
+    resp.raise_for_status()
+    try:
+        html = resp2html(resp)
+    except (ParserError, ValueError) as exc:
+        raise WebsiteError(f'JavBus 页面无法解析: {url}') from exc
+    if html.xpath('string(//title)').strip().startswith('404 Page Not Found!'):
+        raise MovieNotFoundError(__name__, avid)
 
-    container = html.xpath("//div[@class='container']")[0]
-    title = container.xpath("h3/text()")[0]
-    cover = container.xpath("//a[@class='bigImage']/img/@src")[0]
-    preview_pics = container.xpath("//div[@id='sample-waterfall']/a/@href")
-    info = container.xpath("//div[@class='col-md-3 info']")[0]
-    dvdid = info.xpath("p/span[text()='識別碼:']")[0].getnext().text
-    publish_date = info.xpath("p/span[text()='發行日期:']")[0].tail.strip()
-    duration = info.xpath("p/span[text()='長度:']")[0].tail.replace('分鐘', '').strip()
-    director_tag = info.xpath("p/span[text()='導演:']")
-    if director_tag:    # xpath没有匹配时将得到空列表
-        movie.director = director_tag[0].getnext().text.strip()
-    producer_tag = info.xpath("p/span[text()='製作商:']")
-    if producer_tag:
-        text = producer_tag[0].getnext().text
-        if text:
-            movie.producer = text.strip()
-    publisher_tag = info.xpath("p/span[text()='發行商:']")
-    if publisher_tag:
-        text = publisher_tag[0].getnext().text
-        if text:
-            movie.publisher = text.strip()
-    serial_tag = info.xpath("p/span[text()='系列:']")
-    if serial_tag:
-        movie.serial = serial_tag[0].getnext().text
+    for container in html.find_class('container'):
+        title = container.xpath('normalize-space(h3)')
+        panels = container.find_class('info')
+        if not title or not panels:
+            continue
+        info = panels[0]
+        fields = {}
+        for row in info.xpath('./p[span]'):
+            label = row.xpath('normalize-space(span[1])')
+            key = label.rstrip(':：').strip()
+            fields[key] = row.text_content().strip()[len(label):].strip()
+        dvdid = fields.get('識別碼') or fields.get('识别码')
+        if not dvdid:
+            continue
+        if re.sub('[-_ ]', '', dvdid).casefold() != re.sub('[-_ ]', '', avid).casefold():
+            raise WebsiteError(f'JavBus 返回的番号不匹配: {dvdid} / {avid}')
+        cover = container.xpath(
+            "string(.//a[contains(concat(' ', normalize-space(@class), ' '), ' bigImage ')]//img/@src)")
+        return html, info, fields, dvdid, title, cover or None
+    raise WebsiteError(f'JavBus 缺少影片详情或番号: {url}')
+
+
+def parse_data(movie: MovieInfo):
+    """镜像不可用时尝试官网。只在确认详情页番号后写入数据。"""
+    bases = [permanent_url]
+    mirror = (base_url or '').rstrip('/')
+    if mirror and mirror != permanent_url:
+        bases.insert(0, mirror)
+    for index, base in enumerate(bases):
+        try:
+            html, info, fields, dvdid, title, cover = _detail(f'{base}/{movie.dvdid}', movie.dvdid)
+            break
+        except (requests.RequestException, WebsiteError) as exc:
+            if index == len(bases) - 1:
+                raise
+            logger.warning('JavBus 镜像异常，尝试官网: %s', exc)
+
+    preview_pics = html.xpath("//div[@id='sample-waterfall']/a/@href")
+    publish_date = fields.get('發行日期') or fields.get('发行日期')
+    duration = re.search(r'\d+', fields.get('長度') or fields.get('长度') or '')
+    movie.director = fields.get('導演') or fields.get('导演')
+    movie.producer = fields.get('製作商') or fields.get('制作商')
+    movie.publisher = fields.get('發行商') or fields.get('发行商')
+    movie.serial = fields.get('系列') or None
     # genre, genre_id
-    genre_tags = info.xpath("//span[@class='genre']/label/a")
+    genre_tags = info.xpath(".//span[@class='genre']/label/a[@href]")
     genre, genre_id = [], []
     for tag in genre_tags:
         tag_url = tag.get('href')
@@ -244,7 +265,7 @@ def parse_data(movie: MovieInfo):
     movie.preview_pics = preview_pics
     if publish_date != '0000-00-00':    # 丢弃无效的发布日期
         movie.publish_date = publish_date
-    movie.duration = duration if int(duration) else None
+    movie.duration = duration.group() if duration and int(duration.group()) else None
     movie.genre = genre
     movie.genre_id = genre_id
     movie.actress = actress

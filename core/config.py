@@ -149,6 +149,8 @@ class Config(configparser.ConfigParser):
                 # 编码问题不一定报 UnicodeDecodeError, 因此要捕获所有异常
                 logger.debug('解析配置文件时出错', exc_info=True)
         else:
+            if args.dry_run:
+                raise SystemExit('配置文件解析失败，预览模式不会重写配置')
             backup = gen_backup_path(cfg_file)
             copyfile(cfg_file, backup)
             dump_config(cfg_file)
@@ -167,7 +169,8 @@ class Config(configparser.ConfigParser):
                     missed_items.append(f"'{sec}:{opt}'")
         if missed_items:
             logger.warning('使用默认配置补全缺失的配置项: ' + ', '.join(missed_items))
-            self.update_cfg_file(cfg_file)
+            if not args.dry_run:
+                self.update_cfg_file(cfg_file)
 
     def update_cfg_file(self, cfg_file):
         """将内置的配置文件作为模板，基于self重写cfg_file"""
@@ -230,7 +233,14 @@ def is_url(url: str):
 
 
 def norm_int(cfg: Config):
-    """转换所有的整数类型配置"""
+    """校验数值和抓取策略。"""
+    for key in ('workers', 'site_workers', 'failure_limit'):
+        cfg.Crawler[key] = max(1, cfg.getint('Crawler', key))
+    for key in ('site_interval', 'movie_timeout', 'cooldown', 'cache_ttl'):
+        cfg.Crawler[key] = max(0, cfg.getfloat('Crawler', key))
+    cfg.Crawler.early_stop = cfg.getboolean('Crawler', 'early_stop')
+    cfg.priorities = {k: tuple(v.strip() for v in value.split(',') if v.strip())
+                      for k, value in cfg.FieldPriority.items() if value.strip()}
     cfg.Network.retry = cfg.getint('Network', 'retry')
     cfg.Network.timeout = cfg.getint('Network', 'timeout')
     cfg.NamingRule.max_path_len = min(cfg.getint('NamingRule', 'max_path_len'), 256)
@@ -250,7 +260,7 @@ def norm_tuples(cfg: Config):
     items = cfg.File.ignore_folder.split(';')
     cfg.File.ignore_folder = tuple(items)
     # required_keys: 转换为元组
-    items = cfg.Crawler.required_keys.split(',')
+    items = [k.strip() for k in cfg.Crawler.required_keys.split(',') if k.strip()]
     cfg.Crawler.required_keys = tuple(items)
     # use_ai_crop_labels: 转换为元祖
     items = cfg.Picture.use_ai_crop_labels.upper().split(',')
@@ -265,6 +275,7 @@ def norm_boolean(cfg: Config):
             ('Crawler', 'title__remove_actor'),
             ('Crawler', 'title__chinese_first'),
             ('Crawler', 'use_tokyolib'),
+            ('Crawler', 'unify_actress_name'),
             ('Picture', 'use_big_cover'),
             ('Picture', 'use_ai_crop'),
             ('Picture', 'add_label_to_cover'),
@@ -422,7 +433,14 @@ def parse_args():
     parser.add_argument('--only-scan', action='store_true', help='仅识别，不刮削')
     parser.add_argument('--only-fetch', action='store_true', help='仅刮削data-cache-file缓存文件中的数据')
     # 忽略无法识别的参数，避免传入供pytest使用的参数时报错
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--resume', action='store_true', help='跳过已有完整结果的成功任务')
+    selection.add_argument('--retry-failed', action='store_true', help='仅重试失败任务')
+    parser.add_argument('--refresh-cache', action='store_true', help='忽略旧的站点缓存并重新抓取')
+    parser.add_argument('--dry-run', action='store_true', help='只预览整理路径，不写入媒体目录或任务库')
     args, unknown = parser.parse_known_args()
+    if args.dry_run and (args.only_scan or args.shutdown):
+        parser.error('--dry-run 不能与 --only-scan 或 --shutdown 同用')
 
     # 验证相关参数的有效性
     if args.config:

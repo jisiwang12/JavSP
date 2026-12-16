@@ -19,7 +19,7 @@ def mei_path(path):
     if getattr(sys, 'frozen', False):
         return os.path.join(sys._MEIPASS, path)
     else:
-        return path
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), path)
 
 
 def strftime_to_minutes(s: str) -> int:

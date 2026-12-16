@@ -28,7 +28,8 @@ def prepare_files(files):
         folder = os.path.split(path)[0]
         if folder and (not os.path.exists(folder)):
             os.makedirs(folder)
-        os.system(f'fsutil file createnew "{path}" {size}')
+        with open(path, 'wb') as video:
+            video.truncate(size)
     yield
     rmtree(tmp_folder)
     return

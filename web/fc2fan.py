@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from web.base import resp2html
 from web.exceptions import *
 from core.config import cfg
+from core.scheduler import send
 from core.datatype import MovieInfo
 
 
@@ -29,7 +30,7 @@ def parse_data(movie: MovieInfo):
         html = lxml.html.parse(html_file)
     else:
         url = f"https://fc2club.top/html/{movie.dvdid}.html"
-        r = requests.get(url)
+        r = send(requests.get, url)
         if r.status_code == 404:
             raise MovieNotFoundError(__name__, movie.dvdid)
         elif r.text == '':

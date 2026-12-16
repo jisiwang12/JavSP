@@ -32,11 +32,11 @@ def scan_movies(root: str, only_scan = False, data_cache_file = "") -> List[Movi
     # 扫描所有影片文件并获取它们的番号
     dic = {}    # avid: [abspath1, abspath2...]
     small_videos = {}
+    failed_items.clear()
     for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames.copy():
-            if name.startswith('.') or name in cfg.File.ignore_folder:
-                dirnames.remove(name)
-        for file in filenames:
+        dirnames[:] = sorted(name for name in dirnames
+                             if not name.startswith('.') and name not in cfg.File.ignore_folder)
+        for file in sorted(filenames):
             ext = os.path.splitext(file)[1].lower()
             if ext in cfg.File.media_ext:
                 fullpath = os.path.join(dirpath, file)

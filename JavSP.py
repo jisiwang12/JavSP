@@ -4,12 +4,11 @@ import sys
 import json
 import time
 import logging
-import requests
-import threading
 from shutil import copyfile
-from typing import Dict, List
+from typing import List
 
-sys.stdout.reconfigure(encoding='utf-8')
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 import colorama
 import pretty_errors
@@ -40,23 +39,16 @@ from core.file import *
 from core.func import *
 from core.image import *
 from core.datatype import Movie, MovieInfo
-from web.base import download
-from web.exceptions import *
+from core.crawler import parallel_crawler
+from core.merger import info_summary
+from core.downloader import download_cover, download_backdrops
+from core.organizer import stage, targets
+from core.cache import Store, task_key
+from core.statistics import report, record
+
 from web.translate import translate_movie_info
 
-actressAliasMap = {}
-if cfg.Crawler.unify_actress_name:
-    actressAliasFilePath = mei_path("data/actress_alias.json")
-    with open(actressAliasFilePath, "r", encoding="utf-8") as file:
-        actressAliasMap = json.load(file)
-
-
-def resolve_alias(name):
-    """将别名解析为固定的名字"""
-    for fixedName, aliases in actressAliasMap.items():
-        if name in aliases:
-            return fixedName
-    return name  # 如果找不到别名对应的固定名字，则返回原名
+STATE_PATH = os.path.abspath('.javsp.sqlite3')
 
 
 def import_crawlers(cfg):
@@ -82,211 +74,6 @@ def import_crawlers(cfg):
     if unknown_mods:
         logger.warning('配置的抓取器无效: ' + ', '.join(unknown_mods))
 
-
-# 爬虫是IO密集型任务，可以通过多线程提升效率
-def parallel_crawler(movie: Movie, tqdm_bar=None):
-    """使用多线程抓取不同网站的数据"""
-    def wrapper(parser, info: MovieInfo, retry):
-        """对抓取器函数进行包装，便于更新提示信息和自动重试"""
-        crawler_name = threading.current_thread().name
-        task_info = f'Crawler: {crawler_name}: {info.dvdid}'
-        for cnt in range(retry):
-            try:
-                parser(info)
-                movie_id = info.dvdid or info.cid
-                logger.debug(f"{crawler_name}: 抓取成功: '{movie_id}': '{info.url}'")
-                setattr(info, 'success', True)
-                if isinstance(tqdm_bar, tqdm):
-                    tqdm_bar.set_description(f'{crawler_name}: 抓取完成')
-                break
-            except MovieNotFoundError as e:
-                logger.debug(e)
-                break
-            except MovieDuplicateError as e:
-                logger.exception(e)
-                break
-            except (SiteBlocked, SitePermissionError, CredentialError) as e:
-                logger.error(e)
-                break
-            except requests.exceptions.RequestException as e:
-                logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{retry}): \n{repr(e)}')
-                if isinstance(tqdm_bar, tqdm):
-                    tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
-            except Exception as e:
-                logger.exception(e)
-
-    # 根据影片的数据源获取对应的抓取器
-    crawler_mods = cfg.CrawlerSelect[movie.data_src]
-    all_info = {i: MovieInfo(movie) for i in crawler_mods}
-    # 番号为cid但同时也有有效的dvdid时，也尝试使用普通模式进行抓取
-    if movie.data_src == 'cid' and movie.dvdid:
-        crawler_mods = crawler_mods + cfg.CrawlerSelect['normal']
-        for i in all_info.values():
-            i.dvdid = None
-        for i in cfg.CrawlerSelect['normal']:
-            all_info[i] = MovieInfo(movie.dvdid)
-    thread_pool = []
-    for mod, info in all_info.items():
-        parser = getattr(sys.modules[mod], 'parse_data')
-        # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
-        # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
-        if hasattr(sys.modules[mod], 'parse_data_raw'):
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1))
-        else:
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, cfg.Network.retry))
-        th.start()
-        thread_pool.append(th)
-    # 等待所有线程结束
-    timeout = cfg.Network.retry * cfg.Network.timeout
-    for th in thread_pool:
-        th.join(timeout=timeout)
-    # 根据抓取结果更新影片类型判定
-    if movie.data_src == 'cid' and movie.dvdid:
-        titles = [all_info[i].title for i in cfg.CrawlerSelect[movie.data_src]]
-        if any(titles):
-            movie.dvdid = None
-            all_info = {k: v for k, v in all_info.items() if k in cfg.CrawlerSelect['cid']}
-        else:
-            logger.debug(f'自动更正影片数据源类型: {movie.dvdid} ({movie.cid}): normal')
-            movie.data_src = 'normal'
-            movie.cid = None
-            all_info = {k: v for k, v in all_info.items() if k not in cfg.CrawlerSelect['cid']}
-    # 删除抓取失败的站点对应的数据
-    all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
-    for info in all_info.values():
-        del info.success
-    # 删除all_info中键名中的'web.'
-    all_info = {k[4:]:v for k,v in all_info.items()}
-    return all_info
-
-
-def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
-    """汇总多个来源的在线数据生成最终数据"""
-    final_info = MovieInfo(movie)
-    ########## 部分字段配置了专门的选取逻辑，先处理这些字段 ##########
-    # genre
-    if 'javdb' in all_info and all_info['javdb'].genre:
-        final_info.genre = all_info['javdb'].genre
-
-    ########## 移除所有抓取器数据中，标题尾部的女优名 ##########
-    if cfg.Crawler.title__remove_actor:
-        for name, data in all_info.items():
-            data.title = remove_trail_actor_in_title(data.title, data.actress)
-    ########## 然后检查所有字段，如果某个字段还是默认值，则按照优先级选取数据 ##########
-    # parser直接更新了all_info中的项目，而初始all_info是按照优先级生成的，已经符合配置的优先级顺序了
-    # 按照优先级取出各个爬虫获取到的信息
-    attrs = [i for i in dir(final_info) if not i.startswith('_')]
-    covers, big_covers, preview_pics = [], [], []
-    for name, data in all_info.items():
-        absorbed = []
-        # 遍历所有属性，如果某一属性当前值为空而爬取的数据中含有该属性，则采用爬虫的属性
-        for attr in attrs:
-            incoming = getattr(data, attr)
-            current = getattr(final_info, attr)
-            if attr == 'cover':
-                if incoming and (incoming not in covers):
-                    covers.append(incoming)
-                    absorbed.append(attr)
-            elif attr == 'big_cover':
-                if incoming and (incoming not in big_covers):
-                    big_covers.append(incoming)
-                    absorbed.append(attr)
-            elif attr == 'preview_pics':
-                if incoming:
-                    for pic in incoming:
-                        if pic not in preview_pics:
-                            preview_pics.append(pic)
-                    absorbed.append(attr)
-            elif attr == 'uncensored':
-                if (current is None) and (incoming is not None):
-                    setattr(final_info, attr, incoming)
-                    absorbed.append(attr)
-            else:
-                if (not current) and (incoming):
-                    setattr(final_info, attr, incoming)
-                    absorbed.append(attr)
-        if absorbed:
-            logger.debug(f"从'{name}'中获取了字段: " + ' '.join(absorbed))
-    # 使用网站的番号作为番号
-    if cfg.Crawler.respect_site_avid:
-        id_weight = {}
-        for name, data in all_info.items():
-            if data.title:
-                if movie.dvdid:
-                    id_weight.setdefault(data.dvdid, []).append(name)
-                else:
-                    id_weight.setdefault(data.cid, []).append(name)
-        # 根据权重选择最终番号
-        if id_weight:
-            id_weight = {k:v for k, v in sorted(id_weight.items(), key=lambda x:len(x[1]), reverse=True)}
-            final_id = list(id_weight.keys())[0]
-            if movie.dvdid:
-                final_info.dvdid = final_id
-            else:
-                final_info.cid = final_id
-    # javdb封面有水印，优先采用其他站点的封面
-    javdb_cover = getattr(all_info.get('javdb'), 'cover', None)
-    if javdb_cover is not None and javdb_cover in covers:
-        if cfg.Crawler.ignore_javdb_cover == 'auto':
-            # 如果有其他封面，完全移除javdb封面（避免并发下载时随机选中）
-            other_covers = [c for c in covers if c != javdb_cover]
-            if other_covers:
-                covers.remove(javdb_cover)
-            else:
-                # 没有其他封面，保留javdb封面但移到末尾
-                covers.remove(javdb_cover)
-                covers.append(javdb_cover)
-        elif cfg.getboolean('Crawler', 'ignore_javdb_cover'):
-            covers.remove(javdb_cover)
-    setattr(final_info, 'covers', covers)
-    setattr(final_info, 'big_covers', big_covers)
-    # 对cover和big_cover赋值，避免后续检查必须字段时出错
-    if covers:
-        final_info.cover = covers[0]
-    if big_covers:
-        final_info.big_cover = big_covers[0]
-    # javdb剧照可能有水印，优先采用其他站点的剧照
-    javdb_preview_pics = getattr(all_info.get('javdb'), 'preview_pics', None)
-    if javdb_preview_pics and preview_pics:
-        other_pics = [p for p in preview_pics if p not in javdb_preview_pics]
-        if other_pics:
-            # 有其他剧照，完全移除javdb剧照
-            preview_pics = other_pics
-        else:
-            # 没有其他剧照，保留javdb剧照但移到末尾
-            javdb_only = [p for p in preview_pics if p in javdb_preview_pics]
-            non_javdb = [p for p in preview_pics if p not in javdb_preview_pics]
-            preview_pics = non_javdb + javdb_only
-    setattr(final_info, 'preview_pics', preview_pics if preview_pics else None)
-    ########## 部分字段放在最后进行检查 ##########
-    # 特殊的 genre
-    if final_info.genre is None:
-        final_info.genre = []
-    if movie.hard_sub:
-        final_info.genre.append('内嵌字幕')
-    if movie.uncensored:
-        final_info.genre.append('无码流出/破解')
-    # title
-    if cfg.Crawler.title__chinese_first and 'airav' in all_info:
-        if all_info['airav'].title and final_info.title != all_info['airav'].title:
-            final_info.ori_title = final_info.title
-
-    # 女优别名固定
-    if cfg.Crawler.unify_actress_name and bool(final_info.actress_pics):
-        final_info.actress = [resolve_alias(i) for i in final_info.actress]
-        if final_info.actress_pics:
-            final_info.actress_pics = {
-                resolve_alias(key): value for key, value in final_info.actress_pics.items()
-            }
-
-    # 检查是否所有必需的字段都已经获得了值
-    for attr in cfg.Crawler.required_keys:
-        if not getattr(final_info, attr, None):
-            logger.error(f"所有抓取器均未获取到字段: '{attr}'，抓取失败")
-            return False
-    # 必需字段均已获得了值：将最终的数据附加到movie
-    movie.info = final_info
-    return True
 
 def generate_names(movie: Movie):
     """按照模板生成相关文件的文件名"""
@@ -394,7 +181,8 @@ def generate_names(movie: Movie):
 def postStep_videostation(movie: Movie):
     """使用群晖Video Station时，生成额外的影片poster、fanart文件"""
     fanart_ext = os.path.splitext(movie.fanart_file)[1]
-    for file in movie.new_paths:
+    for video in movie.new_paths:
+        file = os.path.join(movie.save_dir, os.path.basename(video))
         # 创建与影片同名的fanart
         samename_fanart = os.path.splitext(file)[0] + fanart_ext
         copyfile(movie.fanart_file, samename_fanart)
@@ -469,13 +257,27 @@ def crop_poster_wrapper(fanart_file, poster_file, method='normal', hard_sub=Fals
 
 def RunNormalMode(all_movies):
     """普通整理模式"""
+    store = None
+    if not args.dry_run or os.path.isfile(STATE_PATH):
+        store = Store(STATE_PATH, readonly=args.dry_run)
+    if args.retry_failed and not store:
+        return []
+
     def process_one_movie(movie):
-        """处理单部影片的完整流程，返回处理成功的movie或None"""
+        started = time.monotonic()
+        key = None
         try:
             filenames = [os.path.split(i)[1] for i in movie.files]
+            if store:
+                key = task_key(movie, cfg.NamingRule.output_folder, cfg.File.enable_file_move)
+                if not store.selected(key, args.resume, args.retry_failed):
+                    logger.info('跳过: %s', filenames)
+                    return None
+                if not args.dry_run:
+                    store.mark(key, 'running')
             logger.info('正在整理: ' + ', '.join(filenames))
 
-            all_info = parallel_crawler(movie)
+            all_info = parallel_crawler(movie, store=store)
             msg = f'为其配置的{len(cfg.CrawlerSelect[movie.data_src])}个抓取器均未获取到影片信息'
             if not all_info:
                 raise Exception(msg)
@@ -487,56 +289,54 @@ def RunNormalMode(all_movies):
             if cfg.Translate.engine:
                 translate_movie_info(movie.info)
 
+            movie.save_dir = None
             generate_names(movie)
             if not movie.save_dir:
                 raise Exception('无法按命名规则生成目标文件夹')
-            if not os.path.exists(movie.save_dir):
-                os.makedirs(movie.save_dir)
+            if args.dry_run:
+                planned = list(targets(movie)) if cfg.File.enable_file_move else movie.files
+                logger.info('预览 %s -> %s, NFO %s', filenames, planned, movie.nfo_file)
+                return movie
+            with stage(movie, cfg.File.enable_file_move):
+                if cfg.Picture.use_big_cover:
+                    cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
+                else:
+                    cover_dl = download_cover(movie.info.covers, movie.fanart_file)
+                if not cover_dl:
+                    raise Exception('下载封面图片失败')
+                cover, pic_path = cover_dl
+                if cover != movie.info.cover:
+                    movie.info.cover = cover
+                if pic_path != movie.fanart_file:
+                    movie.fanart_file = pic_path
+                    actual_ext = os.path.splitext(pic_path)[1]
+                    movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
 
-            if cfg.Picture.use_big_cover:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
-            else:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file)
-            if not cover_dl:
-                raise Exception('下载封面图片失败')
-            cover, pic_path = cover_dl
-            if cover != movie.info.cover:
-                movie.info.cover = cover
-            if pic_path != movie.fanart_file:
-                movie.fanart_file = pic_path
-                actual_ext = os.path.splitext(pic_path)[1]
-                movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
+                if cfg.Picture.use_ai_crop and (
+                        movie.info.uncensored or
+                        movie.data_src == 'fc2' or
+                        movie.info.label.upper() in cfg.Picture.use_ai_crop_labels or
+                        (R'\d' in cfg.Picture.use_ai_crop_labels and re.match(r'(\d{6}[-_]\d{3})', movie.info.dvdid))):
+                    method = cfg.Picture.ai_engine
+                else:
+                    method = 'normal'
+                crop_poster_wrapper(movie.fanart_file, movie.poster_file, method, movie.hard_sub, movie.uncensored)
 
-            if cfg.Picture.use_ai_crop and (
-                    movie.info.uncensored or
-                    movie.data_src == 'fc2' or
-                    movie.info.label.upper() in cfg.Picture.use_ai_crop_labels or
-                    (R'\d' in cfg.Picture.use_ai_crop_labels and re.match(r'(\d{6}[-_]\d{3})', movie.info.dvdid))):
-                method = cfg.Picture.ai_engine
-            else:
-                method = 'normal'
-            crop_poster_wrapper(movie.fanart_file, movie.poster_file, method, movie.hard_sub, movie.uncensored)
+                if 'video_station' in cfg.NamingRule.media_servers:
+                    postStep_videostation(movie)
+                if len(movie.files) > 1 and 'universal' not in cfg.NamingRule.media_servers:
+                    postStep_MultiMoviePoster(movie)
 
-            if 'video_station' in cfg.NamingRule.media_servers:
-                postStep_videostation(movie)
-            if len(movie.files) > 1 and 'universal' not in cfg.NamingRule.media_servers:
-                postStep_MultiMoviePoster(movie)
+                write_nfo(movie.info, movie.nfo_file)
 
-            write_nfo(movie.info, movie.nfo_file)
+                # 下载剧照(backdrop)
+                if cfg.Picture.download_backdrops and movie.info.preview_pics:
+                    download_backdrops(movie)
 
-            # 下载剧照(backdrop)
-            if cfg.Picture.download_backdrops and movie.info.preview_pics:
-                download_backdrops(movie)
-
-            if cfg.File.enable_file_move:
-                movie.rename_files()
-                for new_path in movie.new_paths:
-                    if not os.path.exists(new_path):
-                        raise Exception(f'视频文件移动后验证失败，目标文件不存在: {new_path}')
-                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
-            else:
-                logger.info(f'刮削完成，相关文件已保存到: {movie.nfo_file}\n')
-
+            outputs = [movie.nfo_file, movie.poster_file, movie.fanart_file] + movie.new_paths
+            store.mark(key, 'done', json.dumps(list(map(os.path.abspath, outputs))))
+            record('影片', 'ok', started)
+            logger.info('整理完成: %s', movie.save_dir)
             if cfg.Crawler.sleep_after_scraping > 0:
                 time.sleep(cfg.Crawler.sleep_after_scraping)
             return movie
@@ -544,18 +344,9 @@ def RunNormalMode(all_movies):
             logger.debug(e, exc_info=True)
             filenames = [os.path.split(i)[1] for i in movie.files]
             logger.error(f'整理失败 [{", ".join(filenames)}]: {e}')
-            # 清理无视频文件的目标文件夹（仅含元数据的残留目录）
-            if cfg.File.enable_file_move and movie.save_dir and os.path.isdir(movie.save_dir):
-                try:
-                    has_video = any(
-                        os.path.splitext(f)[1].lower() in cfg.File.media_ext
-                        for f in os.listdir(movie.save_dir)
-                    )
-                    if not has_video:
-                        shutil.rmtree(movie.save_dir)
-                        logger.debug(f'已清理无视频的目标文件夹: {movie.save_dir}')
-                except Exception:
-                    logger.debug(f'清理残留文件夹失败: {movie.save_dir}', exc_info=True)
+            record('影片', 'failed', started)
+            if key and not args.dry_run:
+                store.mark(key, 'failed', str(e))
             return None
 
     # 预先计算路径长度模式，避免并行时多线程竞争修改全局配置
@@ -573,6 +364,7 @@ def RunNormalMode(all_movies):
             result = process_one_movie(movie)
             if result:
                 return_movies.append(result)
+        report()
         return return_movies
     else:
         # 并发处理
@@ -580,119 +372,17 @@ def RunNormalMode(all_movies):
         return_movies = []
         completed = 0
         total = len(all_movies)
-        lock = threading.Lock()
         logger.info(f'并发处理影片: {parallel} 个线程, 共 {total} 部影片')
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             future_to_movie = {executor.submit(process_one_movie, m): m for m in all_movies}
             for future in as_completed(future_to_movie):
                 result = future.result()
-                with lock:
-                    completed += 1
-                    if result:
-                        return_movies.append(result)
-                    logger.info(f'进度: {completed}/{total}')
+                completed += 1
+                if result:
+                    return_movies.append(result)
+                logger.info(f'进度: {completed}/{total}')
+        report()
         return return_movies
-
-
-def download_cover(covers, fanart_path, big_covers=[]):
-    """按优先级顺序下载封面图片，返回第一个成功的 (url, pic_path)
-
-    covers/big_covers 的列表顺序即优先级（info_summary 会把 javdb 封面放在末尾作兜底），
-    因此必须严格按序尝试，不能并发抢跑，否则低优先级的 javdb 封面可能抢先命中。
-    """
-    def _try_download(url):
-        """尝试下载一个URL，成功返回(url, pic_path)，失败返回None"""
-        pic_path = get_pic_path(fanart_path, url)
-        for _ in range(cfg.Network.retry):
-            try:
-                info = download(url, pic_path)
-                if valid_pic(pic_path):
-                    return (url, pic_path)
-            except requests.exceptions.HTTPError:
-                break
-            except Exception:
-                pass
-        return None
-
-    def _download_in_order(urls):
-        """严格按 urls 的优先级顺序尝试，返回第一个成功的结果"""
-        for url in urls:
-            result = _try_download(url)
-            if result:
-                return result
-        return None
-
-    # 优先下载高清封面
-    if big_covers:
-        result = _download_in_order(big_covers)
-        if result:
-            url, pic_path = result
-            filesize = get_fmt_size(pic_path)
-            width, height = get_pic_size(pic_path)
-            logger.info(f"已下载高清封面: {width}x{height}, {filesize}")
-            return result
-
-    # 高清封面全部失败，按优先级顺序尝试普通封面
-    if covers:
-        result = _download_in_order(covers)
-        if result:
-            return result
-
-    logger.error(f"下载封面图片失败")
-    logger.debug('big_covers:'+str(big_covers) + ', covers'+str(covers))
-    return None
-
-def get_pic_path(fanart_path, url):
-    fanart_base = os.path.splitext(fanart_path)[0]
-    pic_extend = url.split('.')[-1]
-    # 判断 url 是否带？后面的参数
-    if '?' in pic_extend:
-        pic_extend = pic_extend.split('?')[0]
-
-    pic_path = fanart_base + "." + pic_extend
-    return pic_path
-
-
-def download_backdrops(movie):
-    """下载剧照作为Emby/Jellyfin的backdrop"""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    def _try_download(url, output_path):
-        """尝试下载一个URL"""
-        for _ in range(cfg.Network.retry):
-            try:
-                download(url, output_path)
-                if os.path.getsize(output_path) > 0:
-                    return True
-            except Exception:
-                pass
-        return False
-
-    preview_pics = movie.info.preview_pics
-    if not preview_pics:
-        return
-
-    # Emby/Jellyfin backdrop命名规则: fanart1.jpg, fanart2.jpg...
-    save_dir = movie.save_dir
-
-    if len(preview_pics) == 1:
-        ext = preview_pics[0].split('.')[-1].split('?')[0]
-        backdrop_path = os.path.join(save_dir, f'fanart1.{ext}')
-        if _try_download(preview_pics[0], backdrop_path):
-            logger.info(f"已下载剧照: fanart1.{ext}")
-    else:
-        downloaded = 0
-        with ThreadPoolExecutor(max_workers=min(len(preview_pics), 4)) as executor:
-            futures = {}
-            for i, url in enumerate(preview_pics):
-                ext = url.split('.')[-1].split('?')[0] if '.' in url else 'jpg'
-                backdrop_path = os.path.join(save_dir, f'fanart{i+1}.{ext}')
-                futures[executor.submit(_try_download, url, backdrop_path)] = i
-            for future in as_completed(futures):
-                if future.result():
-                    downloaded += 1
-        if downloaded > 0:
-            logger.info(f"已下载 {downloaded} 张剧照作为backdrop")
 
 
 def error_exit(success, err_info):
@@ -721,17 +411,21 @@ def only_fetch():
     if len(movie_list) == 0:
         return 0
     for mov in movie_list:
-        movie = Movie(mov['dvdid'])
+        movie = Movie(mov['dvdid']) if mov['dvdid'] else Movie(cid=mov['cid'])
         for k, v in mov.items():
             setattr(movie, k, v)
         movies.append(movie)
     rmovies = RunNormalMode(movies)
-    # 将数据回写到缓存文件
+    if args.dry_run:
+        return 0
+    # 保留未完成和已跳过的输入，避免下一轮重试丢失任务。
+    done = {id(m) for m in rmovies}
     store_movies = []
-    for m in rmovies:
-        d = m.__dict__
-        d['info'] = {'title': m.info.title}
-        store_movies.append(d)
+    for m, original in zip(movies, movie_list):
+        if id(m) in done:
+            store_movies.append(dict(vars(m), info={'title': m.info.title}))
+        else:
+            store_movies.append(original)
     json_str = json.dumps(store_movies, ensure_ascii=False)
     # 打开文件进行写入
     with open(args.data_cache_file, 'w', encoding='utf-8') as file:
@@ -748,11 +442,13 @@ if __name__ == "__main__":
     # 检查更新
     version_info = 'JavSP ' + getattr(sys, 'javsp_version', '未知版本/从代码运行')
     logger.debug(version_info.center(60, '='))
-    check_update(cfg.Other.check_update, cfg.Other.auto_update)
+    if not args.dry_run:
+        check_update(cfg.Other.check_update, cfg.Other.auto_update)
     root = get_scan_dir(cfg.File.scan_dir)
     error_exit(root, '未选择要扫描的文件夹')
     # 导入抓取器，必须在chdir之前
     import_crawlers(cfg)
+    root = os.path.abspath(root)
     os.chdir(root)
 
     if args.only_fetch == True:

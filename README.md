@@ -13,7 +13,7 @@
 ![License](https://img.shields.io/github/license/Yuukiy/JavSP)
 [![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
 ![Python 3.8](https://img.shields.io/badge/python-3.8-green.svg)
-[![Crawlers test](https://img.shields.io/github/actions/workflow/status/Yuukiy/JavSP/test-web-funcs.yml?label=crawlers%20test)](https://github.com/Yuukiy/JavSP/actions/workflows/test-web-funcs.yml)
+[![Offline tests](https://img.shields.io/github/actions/workflow/status/Yuukiy/JavSP/offline.yml?label=offline%20tests)](https://github.com/Yuukiy/JavSP/actions/workflows/offline.yml)
 [![Latest release](https://img.shields.io/github/v/release/Yuukiy/JavSP)](https://github.com/Yuukiy/JavSP/releases/latest)
 [![996.icu](https://img.shields.io/badge/link-996.icu-red.svg)](https://996.icu)
 
@@ -24,7 +24,7 @@
 - [x] 自动识别影片番号
 - [x] 支持处理影片分片
 - [x] 汇总多个站点的数据生成NFO数据文件
-- [x] 每天自动对站点抓取器进行测试
+- [x] 推送和提交合并请求时自动运行离线测试
 - [x] 多线程并行抓取
 - [x] 下载高清封面
 - [x] 基于AI人体分析裁剪素人等非常规封面的海报
@@ -63,6 +63,47 @@
 更详细的使用说明请前往 [JavSP Wiki](https://github.com/Yuukiy/JavSP/wiki) 查看
 
 如果使用的时候遇到问题也欢迎给我反馈😊
+
+### 批量整理和重试
+
+建议先预览。以下命令都从同一工作目录运行，路径按实际情况替换。
+
+```bash
+python JavSP.py -i "/media/inbox" --dry-run
+python JavSP.py -i "/media/inbox" --resume
+python JavSP.py -i "/media/inbox" --retry-failed --refresh-cache
+```
+
+| 选项 | 行为 |
+| --- | --- |
+| `--dry-run` | 抓取并预览目标路径。仍可能联网、翻译和写日志，跳过图片下载、媒体写入、移动和任务库写入。 |
+| `--resume` | 跳过已成功且视频、NFO、海报和封面仍存在的任务。新任务、失败任务和中断任务会重新处理。 |
+| `--retry-failed` | 只处理上次明确记录为失败的任务，和 `--resume` 互斥。 |
+| `--refresh-cache` | 所选任务跳过旧元数据缓存，重新请求站点。修改命名规则或字段优先级后，去掉 `--resume` 可重新生成已有结果。 |
+
+程序在启动目录生成 `.javsp.sqlite3`。其中包含本地路径、错误信息和影片元数据，请勿公开分享。任务按番号、来源类型、原路径、源文件大小和修改时间、输出目录以及是否移动来匹配。续刮以影片为单位，处理本次扫描还能找到的文件。已移动出扫描范围的影片不会被重新处理。意外断电后如有分片散落在两个目录，请先检查 `FileMove.log` 和实际文件，再继续整理。
+
+`--only-fetch` 回写 JSON 时保留失败和跳过的输入记录，成功记录包含 `info.title`。预览时保持原 JSON 不变。
+
+### 并发、缓存和优先级
+
+旧配置会先备份为 `.bak` 再补齐默认项。以下项目位于 `[Crawler]`。
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `parallel_movies` | 1 | 同时处理的影片数 |
+| `workers` | 12 | 抓取线程数及统一请求接口的并发上限 |
+| `site_workers` / `site_interval` | 2 / 0.2 | 每个抓取器及每个主机分别限制并发和启动间隔，间隔单位为秒 |
+| `movie_timeout` | 0 | 单片等待元数据的秒数。0 使用 `retry × timeout`，默认 30 秒。翻译、图片和文件操作单独计时。 |
+| `early_stop` | no | 开启后，优先来源返回且必需字段和封面齐全时可提前结束，部分可选字段和备用封面可能缺失。 |
+| `failure_limit` / `cooldown` | 3 / 60 | 同一抓取器连续发生网络故障或访问受限后暂停的阈值和秒数。未找到影片不计入故障。 |
+| `cache_ttl` | 86400 | 按站点和番号复用元数据的秒数。0 关闭元数据缓存，仍保留任务记录。 |
+
+超时或提前结束后，程序取消排队中的任务并忽略迟到结果。已在运行的网络请求可能继续到返回或自身超时。日志汇总本次影片、站点及 JavDB API 的处理次数、成功率和平均耗时，站点成功数包含缓存命中。
+
+在 `[FieldPriority]` 中可以分别设置 `title`、`actress`、`plot`、`score`、`genre`、`cover` 和 `big_cover`。例如 `score = javdb,javbus` 表示优先选取这两个来源的非空评分，缺失时回退到原顺序。这里仅调整已启用的来源。高清封面仍优先，普通封面仍遵守 `ignore_javdb_cover`。
+
+整理时先在目标目录内暂存图片与 NFO。成功时更新同名元数据，已有视频同名时停止移动。发生异常时按相反顺序恢复已移动的分片及旧元数据。请确保每部影片的输出路径互不冲突，尤其是使用通用文件名 `movie.nfo` 时。
 
 ## 问题反馈
 

@@ -17,6 +17,7 @@ from requests.models import Response
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from core.config import cfg
+from core.scheduler import send, request_slot
 from web.exceptions import *
 
 
@@ -66,7 +67,7 @@ class Request():
         return wrapper
 
     def get(self, url, delay_raise=False):
-        r = self.__get(url,
+        r = send(self.__get, url,
                       headers=self.headers,
                       proxies=self.proxies,
                       cookies=self.cookies,
@@ -76,7 +77,7 @@ class Request():
         return r
 
     def post(self, url, data, delay_raise=False):
-        r = self.__post(url,
+        r = send(self.__post, url,
                       data=data,
                       headers=self.headers,
                       proxies=self.proxies,
@@ -87,7 +88,7 @@ class Request():
         return r
 
     def head(self, url, delay_raise=True):
-        r = self.__head(url,
+        r = send(self.__head, url,
                       headers=self.headers,
                       proxies=self.proxies,
                       cookies=self.cookies,
@@ -111,7 +112,7 @@ class DownloadProgressBar(tqdm):
 
 def request_get(url, cookies={}, timeout=cfg.Network.timeout, delay_raise=False):
     """获取指定url的原始请求"""
-    r = requests.get(url, headers=headers, proxies=cfg.Network.proxy, cookies=cookies, timeout=timeout)
+    r = send(requests.get, url, headers=headers, proxies=cfg.Network.proxy, cookies=cookies, timeout=timeout)
     if not delay_raise:
         if r.status_code == 403 and b'>Just a moment...<' in r.content:
             raise SiteBlocked(f"403 Forbidden: 无法通过CloudFlare检测: {url}")
@@ -125,7 +126,7 @@ def request_get(url, cookies={}, timeout=cfg.Network.timeout, delay_raise=False)
 
 def request_post(url, data, cookies={}, timeout=cfg.Network.timeout, delay_raise=False):
     """向指定url发送post请求"""
-    r = requests.post(url, data=data, headers=headers, proxies=cfg.Network.proxy, cookies=cookies, timeout=timeout)
+    r = send(requests.post, url, data=data, headers=headers, proxies=cfg.Network.proxy, cookies=cookies, timeout=timeout)
     if not delay_raise:
         if r.status_code in (522, 523, 524):
             raise SiteBlocked(f"{r.status_code}: 站点源站无响应，暂时无法访问: {url}")
@@ -196,7 +197,7 @@ def dump_xpath_node(node, filename=None):
 def is_connectable(url, timeout=3):
     """测试与指定url的连接"""
     try:
-        r = requests.get(url, headers=headers, timeout=timeout)
+        r = send(requests.get, url, headers=headers, timeout=timeout)
         return True
     except requests.exceptions.RequestException as e:
         logger.debug(f"Not connectable: {url}\n" + repr(e))
@@ -206,22 +207,22 @@ def is_connectable(url, timeout=3):
 def urlretrieve(url, filename=None, reporthook=None, headers=None):
     """使用requests实现urlretrieve"""
     # https://blog.csdn.net/qq_38282706/article/details/80253447
-    with contextlib.closing(requests.get(url, headers=headers,
-                                         proxies=cfg.Network.proxy, stream=True,
-                                         timeout=cfg.Network.timeout)) as r:
+    with request_slot(url, cfg.Network.timeout) as timeout, contextlib.closing(
+            requests.get(url, headers=headers, proxies=cfg.Network.proxy,
+                         stream=True, timeout=timeout)) as r:
+        r.raise_for_status()
         header = r.headers
         with open(filename, 'wb+') as fp:
-            bs = 1024
+            bs = 64 * 1024
             size = -1
             blocknum = 0
             if "content-length" in header:
                 size = int(header["Content-Length"])    # 文件总大小（理论值）
             if reporthook:                              # 写入前运行一次回调函数
                 reporthook(blocknum, bs, size)
-            for chunk in r.iter_content(chunk_size=1024):
+            for chunk in r.iter_content(chunk_size=bs):
                 if chunk:
                     fp.write(chunk)
-                    fp.flush()
                     blocknum += 1
                     if reporthook:
                         reporthook(blocknum, bs, size)  # 每写入一次运行一次回调函数
