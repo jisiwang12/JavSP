@@ -182,26 +182,60 @@ def baidu_translate(texts, to='zh'):
     return result
 
 
-_google_trans_wait = 60
-def google_trans(texts, to='zh_CN'):
-    """使用Google翻译文本（默认翻译为简体中文）"""
-    # API: https://www.jianshu.com/p/ce35d89c25c3
-    # client参数的选择: https://github.com/lmk123/crx-selection-translate/issues/223#issue-184432017
-    global _google_trans_wait
-    url = f"https://translate.google.com.hk/translate_a/single?client=gtx&dt=t&dj=1&ie=UTF-8&sl=auto&tl={to}&q={texts}"
-    r = send(requests.get, url, proxies=cfg.Network.proxy)
-    while r.status_code == 429:
-        logger.warning(f"HTTP {r.status_code}: {r.reason}: Google翻译请求超限，将等待{_google_trans_wait}秒后重试")
-        time.sleep(_google_trans_wait)
-        r = send(requests.get, url, proxies=cfg.Network.proxy)
-        if r.status_code == 429:
-            _google_trans_wait += random.randint(60, 90)
-    if r.status_code == 200:
-        result = r.json()
-    else:
-        result = {'error_code': r.status_code, 'error_msg': r.reason}
-    time.sleep(4) # Google翻译的API有QPS限制，因此需要等待一段时间
-    return result
+_GOOGLE_FREE_URL = 'https://clients5.google.com/translate_a/t'
+_GOOGLE_FREE_CLIENTS = ('at', 'dict-chrome-ex', 'gtx', 'te_lib')
+_google_last_access = 0.0
+
+
+def _google_free_parse(data):
+    if not isinstance(data, list) or not data:
+        return ''
+    # clients5 with sl=auto returns [["译文", "ja"]]; sl=ja returns ["译文"].
+    first = data[0]
+    if isinstance(first, str):
+        return first
+    if isinstance(first, list):
+        if first and isinstance(first[0], str):
+            return first[0]
+        if first and isinstance(first[0], list):
+            return ''.join(sub[0] for sub in first if isinstance(sub, list) and sub and isinstance(sub[0], str))
+    return ''
+
+
+def google_trans(texts, to='zh-CN'):
+    """使用 Google 免 key 端点（clients5）翻译文本；逐个 client 轮换重试。"""
+    global _google_last_access
+    tl = str(to or 'zh-CN').replace('_', '-')
+    if tl.lower() in ('zh', 'zh-cn', 'zh-hans'):
+        tl = 'zh-CN'
+    wait = 0.6 - (time.monotonic() - _google_last_access)
+    if wait > 0:
+        time.sleep(wait)
+    last = (-2, 'Google翻译失败')
+    proxies = cfg.Network.proxy or None
+    for i, client in enumerate(_GOOGLE_FREE_CLIENTS):
+        try:
+            r = send(requests.get, _GOOGLE_FREE_URL, params={
+                'client': client, 'sl': 'auto', 'tl': tl, 'q': texts,
+            }, proxies=proxies)
+            _google_last_access = time.monotonic()
+            if r.status_code == 200:
+                try:
+                    trans = _google_free_parse(r.json())
+                except ValueError:
+                    trans = ''
+                if trans:
+                    return {'sentences': [{'orig': texts, 'trans': trans}]}
+                last = (r.status_code, 'Google翻译返回格式异常')
+            else:
+                last = (r.status_code, getattr(r, 'reason', '') or 'HTTP error')
+            logger.warning(f"Google翻译 HTTP {last[0]} (client={client})，切换下一个 client 重试")
+        except Exception as exc:
+            last = (-2, repr(exc))
+            logger.warning(f"Google翻译请求异常 (client={client}): {exc!r}")
+        if i + 1 < len(_GOOGLE_FREE_CLIENTS):
+            time.sleep(0.2 * (i + 1))
+    return {'error_code': last[0], 'error_msg': last[1]}
 
 def claude_translate(texts, to="zh_CN"):
     """使用Claude翻译文本（默认翻译为简体中文）"""
