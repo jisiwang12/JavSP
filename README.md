@@ -101,7 +101,9 @@ python JavSP.py -i "/media/inbox" --retry-failed --refresh-cache
 
 超时或提前结束后，程序取消排队中的任务并忽略迟到结果。已在运行的网络请求可能继续到返回或自身超时。日志汇总本次影片、站点及 JavDB API 的处理次数、成功率和平均耗时，站点成功数包含缓存命中。
 
-在 `[FieldPriority]` 中可以分别设置 `title`、`actress`、`plot`、`score`、`genre`、`cover` 和 `big_cover`。例如 `score = javdb,javbus` 表示优先选取这两个来源的非空评分，缺失时回退到原顺序。这里仅调整已启用的来源。高清封面仍优先，普通封面仍遵守 `ignore_javdb_cover`。
+在 `[FieldPriority]` 中可以分别设置 `title`、`actress`、`plot`、`score`、`genre`、`cover` 和 `big_cover`。这里仅调整已启用来源的合并顺序；最终评分还有下述规则。高清封面仍优先，普通封面仍遵守 `ignore_javdb_cover`。
+
+最终评分优先使用 JavDB 抓取器已取得的有效评分，不重复查询。若 JavDB 抓取器未启用或未取得有效评分，则查询 `javdb.com` 的匿名搜索页，无需 Cookie 或 JWT。只有番号精确匹配且有有效评分时才用该评分（5 分制乘 2）；未找到、无人评价或请求/解析失败时，保留按 `[FieldPriority]` 和抓取顺序合并出的评分。
 
 整理时先在目标目录内暂存图片与 NFO。成功时更新同名元数据，已有视频同名时停止移动。发生异常时按相反顺序恢复已移动的分片及旧元数据。请确保每部影片的输出路径互不冲突，尤其是使用通用文件名 `movie.nfo` 时。
 

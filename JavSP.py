@@ -46,6 +46,7 @@ from core.organizer import stage, targets
 from core.cache import Store, task_key
 from core.statistics import report, record
 
+from web.javdb_score import fetch_score_web
 from web.translate import translate_movie_info
 
 STATE_PATH = os.path.abspath('.javsp.sqlite3')
@@ -255,6 +256,29 @@ def crop_poster_wrapper(fanart_file, poster_file, method='normal', hard_sub=Fals
             add_label_to_poster(poster_file, UNCENSORED_MARK_FILE, LabelPostion.BOTTOM_LEFT)
 
 
+def _apply_javdb_score(movie: Movie, all_info):
+    """优先保留 JavDB 抓取器评分，缺失时使用匿名网页补评分。"""
+    existing = getattr(all_info.get('javdb'), 'score', None)
+    try:
+        valid = 0 < float(existing) <= 10
+    except (TypeError, ValueError):
+        valid = False
+    if valid:
+        movie.info.score = existing
+        return
+
+    dvdid = movie.dvdid or movie.info.dvdid or movie.cid
+    try:
+        score = fetch_score_web(dvdid)
+    except Exception:
+        logger.debug('%s: JavDB 匿名评分查询失败，保留合并评分', dvdid, exc_info=True)
+        return
+    if score is not None and score > 0:
+        movie.info.score = '{:.2f}'.format(score * 2)
+    else:
+        logger.debug('%s: JavDB 匿名搜索无有效评分，保留合并评分', dvdid)
+
+
 def RunNormalMode(all_movies):
     """普通整理模式"""
     store = None
@@ -285,6 +309,8 @@ def RunNormalMode(all_movies):
             has_required_keys = info_summary(movie, all_info)
             if not has_required_keys:
                 raise Exception('必需字段缺失')
+
+            _apply_javdb_score(movie, all_info)
 
             if cfg.Translate.engine:
                 translate_movie_info(movie.info)

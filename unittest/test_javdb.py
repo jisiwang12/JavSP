@@ -3,13 +3,73 @@ import os
 import sys
 from email.utils import format_datetime
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import Mock
 
+import pytest
+import requests
 from lxml import html as lxml_html
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import web.javdb as javdb
 import web.base as web_base
 from web.exceptions import SiteBlocked
+from web.javdb_score import fetch_score_web, parse_score_web
+
+
+@pytest.fixture
+def search_results():
+    return '''
+    <section>
+      <a class="box"><div class="video-title"><strong>OMG-004</strong></div>
+        <div class="score"><span class="value">4.9分, 由12人評價</span></div></a>
+      <a class="box"><div class="video-title"><strong>OMG-0440</strong></div>
+        <div class="score"><span class="value">4.8分, 由2人評價</span></div></a>
+      <a class="tile box"><div class="video-title"><strong>OMG-044</strong></div>
+        <div class="score"><span class="value"><span class="score-stars"></span>
+          4.5分,
+          由24人評價
+        </span></div></a>
+      <a class="box"><div class="video-title"><strong>OMG-045</strong></div>
+        <div class="score"><span class="value">0.0分, 由0人評價</span></div></a>
+    </section>
+    '''
+
+
+@pytest.mark.parametrize(('dvdid', 'expected'), [
+    (' omg_ 044\n', 4.5), ('OMG-045', None), ('OMG-046', None),
+    ('OMG-04', None), ('OMG044', None),
+])
+def test_parse_anonymous_score(search_results, dvdid, expected):
+    assert parse_score_web(search_results, dvdid) == expected
+
+
+def test_fetch_anonymous_score_uses_official_site(search_results, monkeypatch):
+    # A .netrc entry, configured crawler cookies and JWT must not reach this request.
+    auth = Mock(return_value=('username', 'password'))
+    monkeypatch.setattr(requests.sessions, 'get_netrc_auth', auth)
+    monkeypatch.setattr(javdb, 'manual_cookies', {'_jdb_session': 'session'})
+    monkeypatch.setenv('JAVDB_TOKEN', 'jwt')
+    monkeypatch.setattr(javdb, 'base_url', 'https://mirror.invalid')
+
+    response = requests.Response()
+    response.status_code = 200
+    response._content = search_results.encode('utf-8')
+    send = Mock(return_value=response)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, 'send', send)
+
+    assert fetch_score_web('omg_ 044') == 4.5
+    send.assert_called_once()
+    request = send.call_args.args[0]
+    assert request.method == 'GET'
+    url = urlsplit(request.url)
+    assert (url.scheme, url.netloc, url.path) == ('https', 'javdb.com', '/search')
+    assert parse_qs(url.query) == {'q': ['omg_ 044'], 't': ['movie']}
+    assert request.headers['Accept-Language'] == 'zh-TW,zh;q=0.9'
+    assert 'Chrome/' in request.headers['User-Agent']
+    assert 'Cookie' not in request.headers
+    assert 'Authorization' not in request.headers
+    auth.assert_not_called()
 
 
 def test_parse_cookie_string():

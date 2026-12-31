@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 import requests
@@ -126,8 +127,46 @@ def test_breaker(movie, monkeypatch):
     assert parser.call_count == 1
 
 
+@pytest.mark.parametrize(('javdb_score', 'anonymous_score', 'error', 'expected'), [
+    pytest.param('9.60', None, None, '9.60', id='existing-javdb-skips-anonymous'),
+    pytest.param(None, 4.5, None, '9.00', id='missing-javdb-source'),
+    pytest.param('', 4.5, None, '9.00', id='javdb-source-without-a-score'),
+    pytest.param('0.00', 4.5, None, '9.00', id='javdb-source-with-zero-score'),
+    pytest.param(None, None, None, '6.50', id='anonymous-miss'),
+    pytest.param(None, None, requests.Timeout, '6.50', id='network-failure'),
+    pytest.param(None, None, ValueError, '6.50', id='parse-failure'),
+])
+def test_final_rating(movie, monkeypatch, javdb_score, anonymous_score, error, expected):
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Translate, 'engine', 'test')
+    monkeypatch.setattr(cfg, 'priorities', {'score': ('fake',)})
+    translated_scores = []
+    monkeypatch.setattr(JavSP, 'translate_movie_info', lambda info: translated_scores.append(info.score))
+    other = MovieInfo(movie)
+    fill(other)
+    other.score = '6.50'
+    all_info = {'fake': other}
+    if javdb_score is not None:
+        all_info['javdb'] = MovieInfo(movie)
+        all_info['javdb'].score = javdb_score
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value=all_info))
+    fetch = Mock(return_value=anonymous_score, side_effect=error)
+    monkeypatch.setattr(JavSP, 'fetch_score_web', fetch)
+    Image.new('RGB', (100, 80)).save('cover.jpg')
+
+    assert JavSP.RunNormalMode([movie]) == [movie]
+    assert translated_scores == [expected]
+    assert movie.info.title == 'Example'
+    assert ElementTree.parse(movie.nfo_file).findtext('rating') == expected
+    if javdb_score == '9.60':
+        fetch.assert_not_called()
+    else:
+        fetch.assert_called_once_with('ABC-123')
+
+
 def test_dry_resume_retry(movie, monkeypatch):
     monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setattr(JavSP, 'fetch_score_web', Mock(return_value=None))
     parser = Mock(side_effect=fill)
     sources(monkeypatch, fake=parser)
     monkeypatch.setattr(args, 'dry_run', True)
@@ -164,8 +203,23 @@ def test_device_refresh_once(monkeypatch):
     register.assert_called_once()
 
 
-def test_local_cli(tmp_path):
+def test_local_cli(tmp_path, monkeypatch):
     import subprocess
+    # 子进程也必须离线：只有匿名评分搜索会得到测试响应。
+    (tmp_path / 'sitecustomize.py').write_text('''
+import requests
+
+def send(self, request, **kwargs):
+    assert request.url == 'https://javdb.com/search?q=FC2-123456&t=movie'
+    response = requests.Response()
+    response.status_code = 200
+    response._content = """<a class="box"><div class="video-title"><strong>FC2-123456</strong></div>
+        <div class="score"><span class="value">4.5分, 由24人評價</span></div></a>""".encode('utf-8')
+    return response
+
+requests.adapters.HTTPAdapter.send = send
+''', encoding='utf-8')
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path), prepend=os.pathsep)
     repo = Path(JavSP.__file__).parent
     folder = tmp_path / 'input'
     folder.mkdir()
@@ -193,7 +247,7 @@ def test_local_cli(tmp_path):
     subprocess.run(command, cwd=tmp_path, check=True, timeout=15)
     assert not video.exists()
     assert next(folder.rglob('*.mp4')).read_bytes() == b'content'
-    assert next(folder.rglob('movie.nfo')).is_file()
+    assert ElementTree.parse(next(folder.rglob('movie.nfo'))).findtext('rating') == '9.00'
     assert next(folder.rglob('poster.jpg')).is_file()
 
 

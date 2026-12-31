@@ -527,6 +527,8 @@ python3 javdb_fetch.py --tags-dict
 
 ## 8. 本仓库实现
 
+App JWT 和网页 Cookie 用于现有的 JavDB 元数据抓取。若该抓取器未取得有效评分，JavSP 会尝试从 `javdb.com` 的匿名搜索页补评分，不需要登录凭据；查不到有效评分时保留合并结果。
+
 | 文件 | 内容 |
 |---|---|
 | `web/javdb.py` | JavDB 抓取器：优先 App API（Bearer JWT + v2 设备签名），失败回退网页抓取；设备凭据自动注册并缓存 |
