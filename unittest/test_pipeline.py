@@ -20,7 +20,7 @@ from core.crawler import parallel_crawler
 from core.datatype import Movie, MovieInfo
 from core.merger import info_summary
 from core.scheduler import scheduler
-from web import javdb
+from web import fanza_cover, javdb
 
 
 @pytest.fixture
@@ -31,6 +31,7 @@ def movie(tmp_path, monkeypatch):
     monkeypatch.setitem(cfg.Crawler, 'sleep_after_scraping', 0)
     monkeypatch.setitem(cfg.Crawler, 'parallel_movies', 2)
     monkeypatch.setattr(scheduler, 'sites', {})
+    monkeypatch.setattr(fanza_cover, '_get', Mock(return_value=None))
     src = tmp_path / 'original.mp4'
     src.write_bytes(b'video')
     m = Movie('ABC-123')
@@ -192,6 +193,207 @@ def test_cover_dedup(tmp_path, monkeypatch):
     monkeypatch.setattr(downloader, '_fetch', fetch)
     assert not downloader.download_cover(['a', 'b'], str(tmp_path / 'img.jpg'), ['a'])
     assert [c.args[0] for c in fetch.call_args_list] == ['a', 'b']
+
+
+@pytest.mark.parametrize(('dry', 'required', 'legacy', 'official', 'success'), [
+    (False, ('cover', 'title'), None, True, True),
+    (False, ('cover', 'title'), None, False, False),
+    (False, ('cover', 'title', 'director'), None, True, False),
+    (True, ('cover', 'title'), None, True, True),
+    (True, ('cover', 'title'), None, False, False),
+    (True, ('cover', 'title'), 'cover.jpg', True, True),
+    (False, ('cover', 'title'), 'cover.jpg', False, True),
+])
+def test_official_cover_pipeline(movie, monkeypatch, dry, required, legacy, official, success):
+    url = 'https://pics.dmm.co.jp/digital/video/abc00123/abc00123pl.jpg'
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Crawler, 'required_keys', required)
+    monkeypatch.setitem(cfg.Picture, 'download_backdrops', True)
+    monkeypatch.setattr(args, 'dry_run', dry)
+    monkeypatch.setattr(JavSP, 'fetch_score_web', Mock(return_value=None))
+    info = MovieInfo(movie)
+    info.title, info.cover, info.preview_pics = 'Existing title', legacy, ['still.jpg']
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value={'fake': info}))
+    lookup = Mock(return_value=url if official else None)
+    monkeypatch.setattr(fanza_cover, 'find_cover', lookup)
+    Image.new('RGB', (360, 240)).save('still.jpg')
+    Image.new('RGB', (400, 280)).save('cover.jpg')
+    data = Path('cover.jpg').read_bytes()
+    fetch = Mock(side_effect=lambda candidate, _: fanza_cover.CoverAttempt(candidate, data if candidate else None))
+    monkeypatch.setattr(fanza_cover, 'fetch_cover', fetch)
+
+    assert bool(JavSP.RunNormalMode([movie])) is success
+    assert lookup.call_count == int('director' not in required and not (dry and legacy))
+    assert fetch.call_count == int(not dry and 'director' not in required)
+    assert Path(movie.files[0]).read_bytes() == b'video'
+    if not dry and success:
+        assert movie.info.cover == (url if official else legacy)
+        assert movie.info.title == 'Existing title'
+        assert ElementTree.parse(movie.nfo_file).findtext('title') == 'ABC-123 Existing title'
+        assert Path(movie.poster_file).is_file()
+        assert Path(movie.fanart_file).is_file()
+        assert Path('fanart1.jpg').is_file()
+    else:
+        assert not list(Path('.').glob('*.nfo'))
+        assert not list(Path('.').glob('*poster*'))
+        assert not list(Path('.').glob('*fanart*'))
+        if dry:
+            assert not Path(JavSP.STATE_PATH).exists()
+
+
+@pytest.mark.parametrize(('required', 'success'), [(('cover',), True), (('cover', 'title'), False)])
+def test_official_only_when_other_fields_not_required(movie, monkeypatch, required, success):
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Crawler, 'required_keys', required)
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value={}))
+    monkeypatch.setattr(JavSP, 'fetch_score_web', Mock(return_value=None))
+    image = Image.new('RGB', (500, 400), 'white')
+    image.paste('red', (0, 0, 250, 400))
+    image.save('test.jpg')
+    data = Path('test.jpg').read_bytes()
+    url = 'https://pics.dmm.co.jp/digital/video/1abc00123/1abc00123pl.jpg'
+    markup = (b'<ul id="list"><li><a href="https://video.dmm.co.jp/av/content/'
+              b'?id=1abc00123">item</a></li></ul>')
+    get = Mock(side_effect=lambda source, *_: data if source == url else markup)
+    monkeypatch.setattr(fanza_cover, '_get', get)
+
+    assert bool(JavSP.RunNormalMode([movie])) is success
+    if success:
+        search, cover = get.call_args_list
+        assert search.args[0] == 'https://www.dmm.co.jp/search/=/searchstr=abc00123/sort=ranking/'
+        assert cover.args[0] == url
+        assert search.args[-1] == cover.args[-1]  # 搜索和下载共用截止时间
+        assert movie.info.cover == url and movie.info.title is None
+        assert Path(movie.fanart_file).read_bytes() == data
+        assert Path(movie.poster_file).is_file()
+        assert ElementTree.parse(movie.nfo_file).findtext('uniqueid') == 'ABC-123'
+    else:
+        get.assert_not_called()
+
+
+def test_official_miss_keeps_required_cover_gate(movie, monkeypatch):
+    info = MovieInfo(movie)
+    info.title, info.big_cover = 'Existing title', 'big.jpg'
+    Image.new('RGB', (360, 240)).save('big.jpg')
+    monkeypatch.setitem(cfg.Crawler, 'required_keys', ('cover', 'title'))
+    monkeypatch.setitem(cfg.Picture, 'use_big_cover', True)
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value={'fake': info}))
+    score = Mock()
+    monkeypatch.setattr(JavSP, 'fetch_score_web', score)
+
+    assert not JavSP.RunNormalMode([movie])
+    score.assert_not_called()
+    assert not list(Path('.').glob('*.nfo'))
+
+
+@pytest.mark.parametrize('timeout', [False, True])
+def test_tagged_movie_uses_official_or_existing_jav321_cover(movie, monkeypatch, timeout):
+    official = 'https://pics.dmm.co.jp/digital/video/abc00123/abc00123pl.jpg'
+    legacy = official.replace('https:', 'http:')
+    Path(movie.files[0]).rename('ABC-123-UC.mp4')
+    movie.files = [str(Path('ABC-123-UC.mp4').resolve())]
+    assert movie.attr_str == '-UC'
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Crawler, 'required_keys', ('cover', 'title'))
+    monkeypatch.setattr(JavSP, 'fetch_score_web', Mock(return_value=None))
+    info = MovieInfo(movie)
+    info.title, info.cover = 'Existing title', legacy
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value={'jav321': info}))
+    image = Image.new('RGB', (500, 400), 'white')
+    image.paste('red', (0, 0, 250, 400))
+    image.save('test.jpg')
+    data = Path('test.jpg').read_bytes()
+    get = Mock(side_effect=requests.Timeout() if timeout else None, return_value=data)
+    monkeypatch.setattr(fanza_cover, '_get', get)
+    download = Mock(side_effect=lambda _, path: Path(path).write_bytes(data))
+    monkeypatch.setattr(downloader, 'download', download)
+    crop = Mock(wraps=JavSP.crop_poster_wrapper)
+    monkeypatch.setattr(JavSP, 'crop_poster_wrapper', crop)
+
+    assert JavSP.RunNormalMode([movie]) == [movie]
+    assert get.call_count == 1 and get.call_args.args[0] == official
+    assert movie.info.cover == (legacy if timeout else official)
+    assert [call.args[0] for call in download.call_args_list] == ([legacy] if timeout else [])
+    assert Path(movie.fanart_file).read_bytes() == data and Path(movie.poster_file).is_file()
+    assert crop.call_args.args[-2:] == (True, True)
+    assert '无码流出/破解' in movie.info.genre
+
+
+@pytest.mark.parametrize(('name', 'before', 'after', 'expected_cid'), [
+    ('1stars00213.mp4', ('cid', 'stars-00213', '1stars00213'), ('normal', 'stars-00213', None), '1stars00213'),
+    ('123_0456.mp4', ('cid', '', '123_0456'), ('cid', '', '123_0456'), '123_0456'),
+    ('h_001abc00001-UC.mp4', ('normal', 'abc-00001', None), ('normal', 'abc-00001', None), 'h_001abc00001'),
+    ('abc-00001-UC.mp4', ('normal', 'abc-00001', None), ('normal', 'abc-00001', None), None),
+    ('FC2-123456-UC.mp4', ('fc2', 'FC2-123456', None), ('fc2', 'FC2-123456', None), None),
+])
+def test_scanned_filename_cover_cid_is_independent_of_metadata(movie, monkeypatch, name, before, after, expected_cid):
+    Path(movie.files[0]).rename(name)
+    monkeypatch.setitem(cfg.File, 'ignore_video_file_less_than', 0)
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Crawler, 'required_keys', ('cover', 'title'))
+    monkeypatch.setattr(JavSP, 'fetch_score_web', Mock(return_value=None))
+
+    def regular(info):
+        info.title, info.cover = 'Existing title', 'legacy.jpg'
+
+    def cid_source(info):
+        if expected_cid == '123_0456':
+            regular(info)
+
+    sources(monkeypatch, regular=regular)
+    monkeypatch.setitem(sys.modules, 'web.cid_test', SimpleNamespace(parse_data=cid_source))
+    monkeypatch.setitem(cfg.CrawlerSelect, 'cid', ('web.cid_test',))
+    monkeypatch.setitem(cfg.CrawlerSelect, 'fc2', ('web.regular',))
+    scanned, = JavSP.scan_movies('.')
+    assert (scanned.data_src, scanned.dvdid, scanned.cid) == before
+    image = Image.new('RGB', (500, 400), 'white')
+    image.paste('red', (0, 0, 250, 400))
+    image.save('legacy.jpg')
+    data = Path('legacy.jpg').read_bytes()
+    get = Mock(return_value=data if expected_cid else None)
+    monkeypatch.setattr(fanza_cover, '_get', get)
+
+    assert JavSP.RunNormalMode([scanned]) == [scanned]
+    assert (scanned.data_src, scanned.dvdid, scanned.cid) == after
+    if expected_cid:
+        url = f'https://pics.dmm.co.jp/digital/video/{expected_cid}/{expected_cid}pl.jpg'
+        assert [call.args[0] for call in get.call_args_list] == [url]
+        assert scanned.info.cover == url
+    else:
+        assert [call.args[0] for call in get.call_args_list] == (
+            ['https://www.dmm.co.jp/search/=/searchstr=abc00001/sort=ranking/'] if before[0] == 'normal' else [])
+        assert scanned.info.cover == 'legacy.jpg'
+    assert Path(scanned.fanart_file).is_file()
+
+
+@pytest.mark.parametrize(('use_big', 'other', 'expected'), [
+    (True, True, 'large.webp'), (False, True, 'chosen.jpg'),
+    (True, False, 'db.jpg'), (False, False, 'db.jpg'),
+])
+def test_official_miss_preserves_cover_policies(movie, monkeypatch, use_big, other, expected):
+    monkeypatch.setitem(cfg.File, 'enable_file_move', False)
+    monkeypatch.setitem(cfg.Crawler, 'ignore_javdb_cover', 'auto')
+    monkeypatch.setitem(cfg.Picture, 'use_big_cover', use_big)
+    monkeypatch.setattr(cfg, 'priorities', {'cover': ('second', 'javdb'), 'big_cover': ('second',)})
+    info = MovieInfo(movie)
+    info.title, info.cover = 'Existing title', 'db.jpg'
+    info.score = '9.00'
+    all_info = {'javdb': info}
+    if other:
+        first, second = MovieInfo(movie), MovieInfo(movie)
+        first.cover, first.big_cover = 'first.jpg', 'larger.jpg'
+        second.cover, second.big_cover = 'chosen.jpg', 'large.webp'
+        all_info.update(first=first, second=second)
+    monkeypatch.setattr(JavSP, 'parallel_crawler', Mock(return_value=all_info))
+    for path in ('db.jpg', 'first.jpg', 'chosen.jpg', 'larger.jpg', 'large.webp'):
+        Image.new('RGB', (200, 160)).save(path)
+    fetch = Mock(wraps=downloader._fetch)
+    monkeypatch.setattr(downloader, '_fetch', fetch)
+
+    assert JavSP.RunNormalMode([movie]) == [movie]
+    assert movie.info.cover == expected
+    assert movie.info.covers == (['chosen.jpg', 'first.jpg'] if other else ['db.jpg'])
+    assert [item.args[0] for item in fetch.call_args_list] == [expected]
 
 
 def test_device_refresh_once(monkeypatch):

@@ -46,6 +46,7 @@ from core.organizer import stage, targets
 from core.cache import Store, task_key
 from core.statistics import report, record
 
+from web import fanza_cover
 from web.javdb_score import fetch_score_web
 from web.translate import translate_movie_info
 
@@ -301,14 +302,26 @@ def RunNormalMode(all_movies):
                     store.mark(key, 'running')
             logger.info('正在整理: ' + ', '.join(filenames))
 
+            cover_cid = fanza_cover.cid_hint(movie)
             all_info = parallel_crawler(movie, store=store)
-            msg = f'为其配置的{len(cfg.CrawlerSelect[movie.data_src])}个抓取器均未获取到影片信息'
-            if not all_info:
-                raise Exception(msg)
+            fanza = fanza_cover.applicable(movie, all_info, cover_cid=cover_cid)
+            if not all_info and not (fanza and set(cfg.Crawler.required_keys) == {'cover'}):
+                raise Exception(f'为其配置的{len(cfg.CrawlerSelect[movie.data_src])}个抓取器均未获取到影片信息')
 
-            has_required_keys = info_summary(movie, all_info)
+            has_required_keys = info_summary(movie, all_info, defer_cover=fanza)
             if not has_required_keys:
                 raise Exception('必需字段缺失')
+            official = None
+            if fanza and 'cover' in cfg.Crawler.required_keys and not movie.info.cover:
+                if args.dry_run:
+                    # 预览只确认候选地址，不下载图片或暂存输出文件。
+                    movie.info.cover = fanza_cover.find_cover(movie, all_info, fanza_cover.deadline(), cover_cid=cover_cid)
+                    has_cover = bool(movie.info.cover)
+                else:
+                    official = fanza_cover.prepare_cover(movie, all_info, cover_cid=cover_cid)
+                    has_cover = bool(official.data)
+                if not has_cover:
+                    raise Exception("必需字段缺失: 'cover'")
 
             _apply_javdb_score(movie, all_info)
 
@@ -324,10 +337,10 @@ def RunNormalMode(all_movies):
                 logger.info('预览 %s -> %s, NFO %s', filenames, planned, movie.nfo_file)
                 return movie
             with stage(movie, cfg.File.enable_file_move):
-                if cfg.Picture.use_big_cover:
-                    cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
-                else:
-                    cover_dl = download_cover(movie.info.covers, movie.fanart_file)
+                if fanza and official is None:
+                    official = fanza_cover.prepare_cover(movie, all_info, cover_cid=cover_cid)
+                big_covers = movie.info.big_covers if cfg.Picture.use_big_cover else None
+                cover_dl = download_cover(movie.info.covers, movie.fanart_file, big_covers, official=official)
                 if not cover_dl:
                     raise Exception('下载封面图片失败')
                 cover, pic_path = cover_dl

@@ -24,7 +24,7 @@ def resolve_alias(name):
     return name  # 如果找不到别名对应的固定名字，则返回原名
 
 
-def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
+def info_summary(movie: Movie, all_info: Dict[str, MovieInfo], *, defer_cover=False):
     """汇总多个来源的在线数据生成最终数据"""
     final_info = MovieInfo(movie)
     ########## 移除所有抓取器数据中，标题尾部的女优名 ##########
@@ -148,6 +148,8 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
 
     # 检查是否所有必需的字段都已经获得了值
     for attr in cfg.Crawler.required_keys:
+        if attr == 'cover' and defer_cover:
+            continue  # 封面专用来源在合并之后校验；其他必需字段仍必须齐全
         if not getattr(final_info, attr, None):
             logger.error(f"所有抓取器均未获取到字段: '{attr}'，抓取失败")
             return False

@@ -71,14 +71,15 @@ def crawl_budget(deadline, stop):
 
 
 @contextmanager
-def request_slot(url, timeout):
-    """Bound concurrent HTTP transfers, including the full streamed response."""
+def request_slot(url, timeout, *, shared=True):
+    """Bound HTTP transfers; isolated callers supply their own concurrency cap."""
     deadline, stop = _budget.get() or (monotonic() + timeout, threading.Event())
     host = scheduler.site('host:' + (urlsplit(url).hostname or ''))
+    network = _network if shared else None
     with host.admit(deadline, stop) as allowed:
         if not allowed:
             raise requests.Timeout('站点请求等待超时')
-        if not _network.acquire(timeout=max(0, deadline - monotonic())):
+        if network is not None and not network.acquire(timeout=max(0, deadline - monotonic())):
             raise requests.Timeout('全局请求等待超时')
         try:
             left = deadline - monotonic()
@@ -86,7 +87,8 @@ def request_slot(url, timeout):
                 raise requests.Timeout('抓取已结束')
             yield min(timeout, left)
         finally:
-            _network.release()
+            if network is not None:
+                network.release()
 
 
 def send(method, url, **kwargs):
